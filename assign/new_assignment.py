@@ -233,13 +233,13 @@ async def _show_valuer_keyboard(message, sess: Session, results: List[Dict]) -> 
 
 # Matches real Ardhisasa application references, anchored on their known
 # prefixes: CNTYINV/<code> (County Stamp Duty — one slash) or
-# REG|DLA|LAS/<TYPE>/<code> (e.g. REG/TSFR/…, REG/LOTL/…, DLA/LEASE/…,
-# LAS/ADJ/…), where <code> is a ~7–12 char uppercase-alnum string.
+# REG|DLA|LAS|STPDT/<TYPE>/<code> (e.g. REG/TSFR/…, REG/LOTL/…, DLA/LEASE/…,
+# LAS/ADJ/…, STPDT/APL/…), where <code> is a ~7–12 char uppercase-alnum string.
 # Anchoring on the prefix is deliberate: the old generic "2+ slashes" pattern
 # both MISSED every CNTYINV ref (only one slash) and FALSELY matched the
 # parcel-number column next to it (e.g. "BLOCK46/175/89"). Extend the prefix
 # group if a new reference family appears.
-_REF_RE = re.compile(r'\b(?:CNTYINV|REG|DLA|LAS)(?:/[A-Z]{2,6})?/[A-Z0-9]{7,12}\b')
+_REF_RE = re.compile(r'\b(?:CNTYINV|REG|DLA|LAS|STPDT)(?:/[A-Z]{2,6})?/[A-Z0-9]{7,12}\b')
 
 # OCR frequently line-wraps a reference right after a slash (e.g. real screenshot
 # output "REG/TSFR/\nQA5RI1FGZB"), which split the ref across a newline and made
