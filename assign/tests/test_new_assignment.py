@@ -85,6 +85,12 @@ class TestExtractRefsFromText(unittest.TestCase):
         refs = na._extract_refs_from_text("REG/TSFR/0ZB5NZK5VK REG/LOTL/NB8JP2N6E DLA/LEASE/XXXX1234YY")
         self.assertEqual(refs, ["REG/TSFR/0ZB5NZK5VK", "REG/LOTL/NB8JP2N6E", "DLA/LEASE/XXXX1234YY"])
 
+    def test_matches_stpdt_ref(self):
+        # Regression: STPDT/APL/<code> was rejected as "no valid reference
+        # number found" until STPDT was added to the recognised prefix group.
+        refs = na._extract_refs_from_text("STPDT/APL/B6OBL57WWL")
+        self.assertEqual(refs, ["STPDT/APL/B6OBL57WWL"])
+
     def test_ignores_parcel_numbers(self):
         # Regression: the parcel column sits next to the ref column; the old regex
         # grabbed "BLOCK46/175/89" (2 slashes) as if it were a reference.
