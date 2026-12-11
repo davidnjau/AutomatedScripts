@@ -95,6 +95,7 @@ class TestAssignOrQueue(unittest.TestCase):
         with patch.object(qa, "_any_valid_tokens", return_value=MagicMock()), \
              patch.object(qa, "auth_headers", return_value={}), \
              patch.object(qa, "build_session", return_value=self._http(False)), \
+             patch.object(qa, "_qa_ref_confirmed_in_dlv", return_value=True), \
              patch.object(qa, "persist_assignment") as mock_persist, \
              patch.object(qa, "_qa_enqueue") as mock_enqueue:
             out = qa._qa_assign_or_queue(["CNTYINV/ABC1234567"], v, "stamp_duty", 111)
@@ -110,6 +111,7 @@ class TestAssignOrQueue(unittest.TestCase):
         with patch.object(qa, "_any_valid_tokens", return_value=MagicMock()), \
              patch.object(qa, "auth_headers", return_value={}), \
              patch.object(qa, "build_session", return_value=self._http(True)), \
+             patch.object(qa, "_qa_ref_confirmed_in_dlv", return_value=True), \
              patch.object(qa, "persist_assignment") as mock_persist, \
              patch.object(qa, "_qa_enqueue") as mock_enqueue:
             out = qa._qa_assign_or_queue(["REG/TSFR/ABC1234567"], v, "stamp_duty", 111)
@@ -120,6 +122,44 @@ class TestAssignOrQueue(unittest.TestCase):
         # Queued (not directly assigned) refs are auto-held later, once
         # DLV Batch's processing job confirms the assignment — not here.
         qa.auto_hold_ref.assert_not_called()
+
+    def test_not_confirmed_in_dlv_queues_without_attempting_post(self):
+        # Regression: fix_application_details blindly does
+        # filter(reference_number=...).update(...) with NO existence check —
+        # a misread/not-yet-arrived ref still gets HTTP 200 "success" with
+        # zero rows touched, and the only symptom was a confusing "released
+        # from hold" a minute later. A ref _qa_ref_confirmed_in_dlv can't
+        # confirm must be queued WITHOUT ever attempting the direct POST.
+        v = {"name": "Godwill", "uid": "u1", "account_number": "a1"}
+        http = self._http(False)
+        with patch.object(qa, "_any_valid_tokens", return_value=MagicMock()), \
+             patch.object(qa, "auth_headers", return_value={}), \
+             patch.object(qa, "build_session", return_value=http), \
+             patch.object(qa, "_qa_ref_confirmed_in_dlv", return_value=False), \
+             patch.object(qa, "persist_assignment") as mock_persist, \
+             patch.object(qa, "_qa_enqueue") as mock_enqueue:
+            out = qa._qa_assign_or_queue(["CNTYINV/GHOST123456"], v, "stamp_duty", 111)
+        self.assertEqual(out["assigned"], [])
+        self.assertEqual(out["queued"], ["CNTYINV/GHOST123456"])
+        http.post.assert_not_called()
+        mock_persist.assert_not_called()
+        mock_enqueue.assert_called_once()
+        qa.auto_hold_ref.assert_not_called()
+
+    def test_land_rent_skips_dlv_confirmation_check(self):
+        # Land Rent has no _search_ref_dlv-equivalent here, so it must still
+        # go straight to the direct-assign attempt (unchanged prior
+        # behavior) rather than being gated by the Stamp-Duty-only check.
+        v = {"name": "G", "uid": "u1", "account_number": "a1"}
+        http = self._http(False)
+        with patch.object(qa, "_any_valid_tokens", return_value=MagicMock()), \
+             patch.object(qa, "auth_headers", return_value={}), \
+             patch.object(qa, "build_session", return_value=http), \
+             patch.object(qa, "_qa_ref_confirmed_in_dlv") as mock_confirm, \
+             patch.object(qa, "persist_assignment"), patch.object(qa, "_qa_enqueue"):
+            out = qa._qa_assign_or_queue(["DLA/LEASE/ABC1234567"], v, "land_rent", 111)
+        mock_confirm.assert_not_called()
+        self.assertEqual(out["assigned"], ["DLA/LEASE/ABC1234567"])
 
     def test_land_rent_body_has_no_node(self):
         v = {"name": "G", "uid": "u1", "account_number": "a1"}
@@ -137,6 +177,27 @@ class TestAssignOrQueue(unittest.TestCase):
         with patch.object(qa, "_any_valid_tokens", return_value=None):
             out = qa._qa_assign_or_queue(["CNTYINV/ABC1234567"], {"name": "G", "uid": "u1"}, "stamp_duty", 111)
         self.assertEqual(out["no_token"], ["CNTYINV/ABC1234567"])
+
+
+class TestQaRefConfirmedInDlv(unittest.TestCase):
+    """_qa_ref_confirmed_in_dlv — the pre-assign existence check. Only a
+    confirmed match is trusted; a clean not-found or an inconclusive search
+    (DlvSearchError) both say "don't trust a direct assign" so the caller
+    queues instead."""
+
+    def test_found_returns_true(self):
+        with patch.object(qa, "_search_ref_dlv", return_value={"id": "1"}):
+            self.assertTrue(qa._qa_ref_confirmed_in_dlv(MagicMock(), "CNTYINV/ABC1234567"))
+
+    def test_confirmed_not_found_returns_false(self):
+        with patch.object(qa, "_search_ref_dlv", return_value=None):
+            self.assertFalse(qa._qa_ref_confirmed_in_dlv(MagicMock(), "CNTYINV/GHOST123456"))
+
+    def test_search_error_returns_false(self):
+        # A transient/inconclusive search must NOT be trusted as "exists" —
+        # same false-confidence failure mode this whole check exists to avoid.
+        with patch.object(qa, "_search_ref_dlv", side_effect=qa.DlvSearchError("boom")):
+            self.assertFalse(qa._qa_ref_confirmed_in_dlv(MagicMock(), "CNTYINV/ABC1234567"))
 
 
 class TestEnqueue(unittest.TestCase):

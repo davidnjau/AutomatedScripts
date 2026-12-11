@@ -66,7 +66,14 @@ from common import (
     persist_assignment,
     persist_valuer,
 )
-from dlv_core import filter_own_records, load_dlv_batch, load_records_where, save_dlv_batch
+from dlv_core import (
+    DlvSearchError,
+    _search_ref_dlv,
+    filter_own_records,
+    load_dlv_batch,
+    load_records_where,
+    save_dlv_batch,
+)
 from hold_tasks import auto_hold_ref
 from endpoints import LRD_FIX_PARCEL_NUMBER_URL, STAMP_DUTY_FIX_APPLICATION_URL
 from new_assignment import _extract_refs_from_text, ocr_extract_refs
@@ -269,11 +276,33 @@ async def _qa_launch(update_or_query, ctx: ContextTypes.DEFAULT_TYPE, valuer: Di
 # Background processing
 # ──────────────────────────────────────────────────────────
 
+def _qa_ref_confirmed_in_dlv(tokens, ref: str) -> bool:
+    """Stamp Duty only: confirm the ref is actually visible in DLV before
+    trusting a direct assign. fix_application_details does a blind
+    filter(reference_number=...).update(...) with NO existence check — a ref
+    that's misread or hasn't reached DLV yet still gets HTTP 200 "success"
+    with zero rows actually touched, and the only place that ever surfaced
+    was a confusing "released from hold" message a minute later from Hold
+    Tasks' own verification pass. Treat anything other than a CONFIRMED
+    match (a clean not-found, or the search itself failing) as "don't trust
+    it" — queueing is always safe (DLV Batch resolves it once it's really
+    there; dlv_stale_check.py's Stale Pending Threshold auto-removes it,
+    with the full audit trail, if it never shows up), so there's no reason
+    to let an unverified direct-assign attempt silently no-op."""
+    try:
+        return _search_ref_dlv(tokens, ref) is not None
+    except DlvSearchError:
+        return False
+
+
 def _qa_assign_or_queue(refs: List[str], valuer: Dict, workflow: str, user_id: int) -> Dict[str, List[str]]:
-    """For each ref: try a direct assignment; if it fails (ref not yet at the
-    DLV valuer stage), queue it onto the DLV Batch queue. Records every
-    outcome in the consolidated store tagged channel='quick_assign'. Blocking
-    (HTTP) — call via asyncio.to_thread. Returns {assigned, queued, failed}."""
+    """For each ref: Stamp Duty refs are first confirmed to actually exist in
+    DLV (see _qa_ref_confirmed_in_dlv) before a direct assignment is
+    attempted; Land Rent has no equivalent search here, so it still tries
+    the direct assign and falls back to queueing on an HTTP-level failure.
+    Queued refs go onto the DLV Batch queue. Records every outcome in the
+    consolidated store tagged channel='quick_assign'. Blocking (HTTP) — call
+    via asyncio.to_thread. Returns {assigned, queued, failed}."""
     tokens = _any_valid_tokens()
     if not tokens:
         return {"no_token": refs, "assigned": [], "queued": [], "failed": []}
@@ -288,6 +317,11 @@ def _qa_assign_or_queue(refs: List[str], valuer: Dict, workflow: str, user_id: i
     out: Dict[str, List[str]] = {"assigned": [], "queued": [], "failed": [], "no_token": []}
 
     for ref in refs:
+        if workflow == "stamp_duty" and not _qa_ref_confirmed_in_dlv(tokens, ref):
+            logger.info("Quick Assign: %s not confirmed in DLV — queueing instead of a blind assign", ref)
+            _qa_enqueue(ref, valuer, workflow, user_id, now)
+            out["queued"].append(ref)
+            continue
         try:
             if workflow == "land_rent":
                 body = {"reference_number": ref, "valuation_officer": uid}
