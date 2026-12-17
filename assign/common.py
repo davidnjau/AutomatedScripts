@@ -1141,11 +1141,19 @@ _ADMIN_ONLY_CATEGORIES: set = set()
 # ICT Admin ("logs only") gets the monitoring bundle: OCR History + Error
 # Report (under 📈 Reports & Analytics) and Token Status + OCR Usage (under
 # 🛠 System — role access reaches it even though System is admin-only for
-# per-user grants). Admin needs no entry here (it bypasses to everything).
+# per-user grants). ROLE_USER (the implicit baseline every allowed user
+# holds) gets 📑 View References so any user can pull the saved/queued
+# references **they** added without an admin granting it — cmd_view_references
+# already scopes a non-admin to their own records via filter_own_records, so
+# this is own-data-only by construction. Admin needs no entry here (it
+# bypasses to everything).
 _ROLE_ACCESS = {
     ROLE_ICT_ADMIN: {
         BTN_CAT_ANALYTICS: [BTN_OCR_HISTORY, BTN_ERROR_REPORT],
         BTN_CAT_SETTINGS:  [BTN_TOKEN_STATUS, BTN_OCR_STATS],
+    },
+    ROLE_USER: {
+        BTN_CAT_ANALYTICS: [BTN_VIEW_REFS],
     },
 }
 
