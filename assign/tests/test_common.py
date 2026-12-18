@@ -762,26 +762,32 @@ class TestIsAdmin(unittest.TestCase):
 
 
 class TestGetUserCategories(unittest.TestCase):
-    """get_user_categories — admins always get every category; a
-    non-admin gets exactly what's been granted (empty by default); and
-    the no-admin-configured safety fallback opens everything to everyone
-    so a restriction can never be permanently un-liftable."""
+    """get_user_categories — admins always get every category; a non-admin
+    gets whatever's been granted PLUS the ROLE_USER baseline (📈 Reports &
+    Analytics, for 📑 View References); and the no-admin-configured safety
+    fallback opens everything to everyone so a restriction can never be
+    permanently un-liftable."""
 
     def test_admin_gets_every_category_regardless_of_grants(self):
         with patch.object(common, "ADMIN_IDS", {111}), \
              patch.object(common, "load_category_access", return_value={"111": []}):
             self.assertEqual(common.get_user_categories(111), list(common._MENU_CATEGORIES))
 
-    def test_non_admin_with_no_grant_gets_nothing(self):
+    def test_non_admin_with_no_grant_gets_only_the_user_baseline(self):
+        # Reports & Analytics is the ROLE_USER baseline (just View References);
+        # a non-admin with no grant gets exactly that, nothing more.
         with patch.object(common, "ADMIN_IDS", {999}), \
+             patch.object(common, "load_roles", return_value={}), \
              patch.object(common, "load_category_access", return_value={}):
-            self.assertEqual(common.get_user_categories(111), [])
+            self.assertEqual(common.get_user_categories(111), [common.BTN_CAT_ANALYTICS])
 
-    def test_non_admin_gets_exactly_what_was_granted(self):
+    def test_non_admin_gets_what_was_granted_plus_the_baseline(self):
         granted = [common.BTN_CAT_LOOKUPS, common.BTN_CAT_VALUERS]
         with patch.object(common, "ADMIN_IDS", {999}), \
+             patch.object(common, "load_roles", return_value={}), \
              patch.object(common, "load_category_access", return_value={"111": granted}):
-            self.assertEqual(common.get_user_categories(111), granted)
+            self.assertEqual(set(common.get_user_categories(111)),
+                             set(granted) | {common.BTN_CAT_ANALYTICS})
 
     def test_no_admin_configured_opens_everything_to_everyone(self):
         """Safety fallback: if ADMIN_TELEGRAM_IDS is empty, nobody could
@@ -840,9 +846,32 @@ class TestRoles(unittest.TestCase):
             restart_allowed = common.button_allowed(9, common.BTN_CAT_SETTINGS, common.BTN_RESTART)
         self.assertEqual(set(cats), {common.BTN_CAT_ANALYTICS, common.BTN_CAT_SETTINGS})
         self.assertEqual(set(sys_btns), {common.BTN_TOKEN_STATUS, common.BTN_OCR_STATS})
-        self.assertEqual(set(ana_btns), {common.BTN_OCR_HISTORY, common.BTN_ERROR_REPORT})
+        # Analytics = the ICT monitoring bundle PLUS View References, which
+        # every user (including an ICT admin) now gets via the ROLE_USER
+        # baseline.
+        self.assertEqual(set(ana_btns),
+                         {common.BTN_OCR_HISTORY, common.BTN_ERROR_REPORT, common.BTN_VIEW_REFS})
         # ICT admin cannot reach Restart (a real System button not in the bundle)
         self.assertFalse(restart_allowed)
+
+    def test_plain_user_gets_view_references_baseline(self):
+        # A user with no stored role and no personal grants still gets the
+        # ROLE_USER baseline: 📑 View References under Reports & Analytics, so
+        # they can pull the saved/queued references they added (own-data only;
+        # cmd_view_references does the filter_own_records scoping).
+        self._write({})
+        with patch.object(common, "ADMIN_IDS", {5}), \
+             patch.object(common, "load_category_access", return_value={}), \
+             patch.object(common, "load_button_access", return_value={}):
+            cats = common.get_user_categories(9)
+            ana_btns = common.get_user_category_buttons(9, common.BTN_CAT_ANALYTICS)
+            view_allowed = common.button_allowed(9, common.BTN_CAT_ANALYTICS, common.BTN_VIEW_REFS)
+            # No baseline leak: a plain user does NOT get the ICT-only bundle.
+            ocr_allowed = common.button_allowed(9, common.BTN_CAT_ANALYTICS, common.BTN_OCR_HISTORY)
+        self.assertEqual(set(cats), {common.BTN_CAT_ANALYTICS})
+        self.assertEqual(set(ana_btns), {common.BTN_VIEW_REFS})
+        self.assertTrue(view_allowed)
+        self.assertFalse(ocr_allowed)
 
     def test_multiple_roles_union(self):
         # ict_admin (monitoring) + a personal grant of Tasks & Assignment.
