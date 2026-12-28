@@ -90,8 +90,11 @@ from common import (
     deny,
     fallback,
     get_valid_tokens,
+    is_admin,
+    is_ict_admin,
     load_saved_assignments,
     load_saved_valuers,
+    load_user_names,
     logger,
     md_escape,
     not_cancel,
@@ -113,6 +116,7 @@ from endpoints import (
 )
 from lookup_reference import _LU_CRED_DEFAULT
 from parcel_lookup import _pl_search_parcel
+from task_block import assessor_field, consideration_field, format_labeled_block
 from token_rotator import _AllTokensExhausted, _TokenRotator, fetch_with_rotation
 
 _HT_WORKERS = 5   # worker pool size for both live-candidate detail lookups and the guard job
@@ -140,6 +144,8 @@ class HT(Enum):
     PARCEL_CONFLICT_CONFIRM = auto()   # (Add + by-parcel) confirm queuing to DLV Batch when held by someone else
     VIEW_QUEUE              = auto()   # held items + interval/check-now/release buttons
     RELEASE_SELECT          = auto()   # multi-select which held refs to manually release
+    SEARCH_REF              = auto()   # type a reference number to look up in the (scoped) held queue
+    SEARCH_DECISION         = auto()   # found-ref detail shown — Release or Keep Holding
 
 
 @dataclass
@@ -155,6 +161,7 @@ class HTSession:
     parcel_valuer:         Optional[Dict] = None                        # (by-parcel) the saved valuer picked to hold it for
     release_items:         List[Dict]   = field(default_factory=list)   # held-queue snapshot for release
     release_selected:       set         = field(default_factory=set)    # refs selected for release
+    search_items:          List[Dict]   = field(default_factory=list)   # held-queue snapshot a 🔍 search may look up (scoped to the viewer)
 
 
 def _get_ht_sess(ctx: ContextTypes.DEFAULT_TYPE) -> HTSession:
@@ -174,13 +181,24 @@ def load_hold_tasks() -> List[Dict]:
     """Every ref currently held (has a `hold` sub-object and isn't
     status=="removed"), projected to the legacy saved_hold_tasks.json item
     shape: {ref, held_valuer_name, held_valuer_uid, held_at, last_checked,
-    last_error}."""
+    last_error}, plus `added_by`/`added_by_name` from the record's top level
+    (NOT the hold sub-object — see save_hold_tasks) when present, so
+    _ht_visible_items can scope the Held Queue to who added each ref. Only
+    included when actually set, so a ref with no attribution (most records
+    predating this, or any assignment path that doesn't track it) doesn't
+    grow a None-valued key on every item."""
     store = _load_consolidated()
-    return [
-        {"ref": ref, **r["hold"]}
-        for ref, r in store.items()
-        if r.get("hold") and r.get("status") != "removed"
-    ]
+    out = []
+    for ref, r in store.items():
+        if not r.get("hold") or r.get("status") == "removed":
+            continue
+        item = {"ref": ref, **r["hold"]}
+        if r.get("added_by") is not None:
+            item["added_by"] = r["added_by"]
+        if r.get("added_by_name"):
+            item["added_by_name"] = r["added_by_name"]
+        out.append(item)
+    return out
 
 
 def auto_hold_ref(ref: str, valuer_name: str, valuer_uid: str) -> None:
@@ -217,17 +235,47 @@ def save_hold_tasks(items: List[Dict]) -> None:
     (see its definition in common.py) against every other writer of the
     same consolidated store — e.g. dlv_batch_job's save_dlv_batch, which
     runs on its own concurrent 1-minute job alongside this module's own
-    hold_tasks_job."""
+    hold_tasks_job.
+
+    `added_by`/`added_by_name` on an item are pulled out and set at the
+    TOP LEVEL of the record (same field DLV Batch/Quick Assign/persist_
+    assignment use for per-user visibility, not nested inside `hold`), and
+    only when the record doesn't already carry one — manually holding a ref
+    someone else originally assigned must never reattribute it away from
+    its original owner. This is what lets _ht_visible_items scope the Held
+    Queue to "refs I added" for a plain user."""
     with _DLV_STORE_LOCK:
         store = _load_consolidated()
         for item in items:
             ref = item.get("ref")
             if not ref:
                 continue
-            hold_fields = {k: v for k, v in item.items() if k != "ref"}
+            hold_fields = {k: v for k, v in item.items() if k not in ("ref", "added_by", "added_by_name")}
             existing = store.get(ref) or {"ref": ref, "status": "assigned"}
-            store[ref] = {**existing, "hold": hold_fields}
+            updated = {**existing, "hold": hold_fields}
+            if not existing.get("added_by") and item.get("added_by") is not None:
+                updated["added_by"] = item["added_by"]
+                if item.get("added_by_name"):
+                    updated["added_by_name"] = item["added_by_name"]
+            store[ref] = updated
         _save_consolidated(store)
+
+
+def _ht_sees_all(user_id: int) -> bool:
+    """True if user_id sees EVERY held task (admin or ICT admin) — otherwise
+    only the ones they themselves added."""
+    return is_admin(user_id) or is_ict_admin(user_id)
+
+
+def _ht_visible_items(items: List[Dict], user_id: int) -> List[Dict]:
+    """Held items user_id may see/act on: all of them for admin/ICT admin,
+    else only the ones whose `added_by` matches them. A held ref with no
+    added_by at all (predates this, or came from an assignment path that
+    doesn't track it) is therefore admin/ICT-only — same precedent as
+    dlv_core.filter_own_records and ocr_audit._oh_visible_records."""
+    if _ht_sees_all(user_id):
+        return items
+    return [i for i in items if i.get("added_by") == user_id]
 
 
 # ──────────────────────────────────────────────────────────
@@ -585,6 +633,7 @@ def _ht_queue_keyboard(items: List[Dict], current_interval: int) -> InlineKeyboa
     rows = [[InlineKeyboardButton("▶️ Check Now", callback_data="htq:now")]]
     rows.extend(interval_buttons[i:i + 2] for i in range(0, len(interval_buttons), 2))
     if items:
+        rows.append([InlineKeyboardButton("🔍 Search Held Ref", callback_data="htq:search")])
         rows.append([InlineKeyboardButton("🗑 Release Task(s)", callback_data="htq:release")])
     rows.append([InlineKeyboardButton("❌ Close", callback_data="htq:close")])
     return InlineKeyboardMarkup(rows)
@@ -623,10 +672,12 @@ async def cmd_hold_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     sess.candidates = []
     sess.selected   = set()
 
-    held_count = len(load_hold_tasks())
+    user_id    = update.effective_user.id
+    held_count = len(_ht_visible_items(load_hold_tasks(), user_id))
+    held_label = "Currently held" if _ht_sees_all(user_id) else "Currently held by you"
     await update.message.reply_text(
         f"✋ *Hold Tasks*\n\n"
-        f"Currently held: *{held_count}* task(s).\n\n"
+        f"{held_label}: *{held_count}* task(s).\n\n"
         "Hold a task to guard its assignment — if someone else takes it over "
         "while it's still at the *valuer report pending* stage, it's "
         "automatically reassigned back to whoever's holding it.",
@@ -781,6 +832,7 @@ async def recv_ht_confirm_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "held_at":          now,
             "last_checked":     "",
             "last_error":       "",
+            "added_by":         query.from_user.id,
         })
     save_hold_tasks(held)
 
@@ -861,6 +913,7 @@ async def recv_ht_manual_valuer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "held_at":          now,
             "last_checked":     "",
             "last_error":       "",
+            "added_by":         query.from_user.id,
         })
     save_hold_tasks(held)
 
@@ -1033,6 +1086,7 @@ async def recv_ht_parcel_valuer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "held_at":          now,
             "last_checked":     "",
             "last_error":       "",
+            "added_by":         query.from_user.id,
         })
         save_hold_tasks(held)
         await query.edit_message_text(
@@ -1095,14 +1149,19 @@ async def recv_ht_parcel_conflict_confirm(update: Update, ctx: ContextTypes.DEFA
 
 
 async def _ht_show_queue(edit_fn, chat_id: int, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    # Render the held-queue report + action keyboard, or end if the queue is empty.
-    items = load_hold_tasks()
+    # Render the held-queue report + action keyboard, scoped to what chat_id
+    # may see (admin/ICT admin: everything; else only refs they added — see
+    # _ht_visible_items) — or end if THEIR scoped view is empty, even if
+    # other users do have tasks held.
+    items = _ht_visible_items(load_hold_tasks(), chat_id)
     if not items:
-        await edit_fn("✅ No tasks are currently held.")
+        empty_msg = "✅ No tasks are currently held." if _ht_sees_all(chat_id) else "✅ You have no tasks currently held."
+        await edit_fn(empty_msg)
         await ctx.bot.send_message(chat_id, "Use the menu to continue.", reply_markup=_main_menu_for(chat_id))
         return ConversationHandler.END
 
-    lines = [f"✋ *Held Tasks* — {len(items)} task(s)\n"]
+    title = "✋ *Held Tasks*" if _ht_sees_all(chat_id) else "✋ *Your Held Tasks*"
+    lines = [f"{title} — {len(items)} task(s)\n"]
     for item in items:
         line = f"• `{item.get('ref', '?')}` → *{md_escape(item.get('held_valuer_name', '?'))}*"
         if item.get("last_error"):
@@ -1152,13 +1211,25 @@ async def recv_ht_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data == "htq:release":
         sess                  = _get_ht_sess(ctx)
-        sess.release_items    = load_hold_tasks()
+        # Scoped to what this user may act on — a non-admin/non-ICT-admin
+        # must never be able to select (and thus release) a ref they didn't
+        # add, even though the picker only shows what's passed here.
+        sess.release_items    = _ht_visible_items(load_hold_tasks(), query.from_user.id)
         sess.release_selected = set()
         await query.edit_message_text(
             "🗑 Tap tasks to select, then confirm removal.",
             reply_markup=_ht_release_keyboard(sess.release_items, sess.release_selected),
         )
         return HT.RELEASE_SELECT
+
+    if data == "htq:search":
+        sess = _get_ht_sess(ctx)
+        sess.search_items = _ht_visible_items(load_hold_tasks(), query.from_user.id)
+        if not sess.search_items:
+            await query.edit_message_text("ℹ️ You have no held tasks to search.")
+            return HT.VIEW_QUEUE
+        await query.edit_message_text("🔍 Type the reference number to look up:")
+        return HT.SEARCH_REF
 
     if data.startswith("htq:interval:"):
         try:
@@ -1175,7 +1246,7 @@ async def recv_ht_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 _hold_tasks_job, interval=new_interval, first=new_interval, name="hold_tasks_job",
             )
 
-        items = load_hold_tasks()
+        items = _ht_visible_items(load_hold_tasks(), query.from_user.id)
         await query.edit_message_reply_markup(reply_markup=_ht_queue_keyboard(items, _hold_tasks_interval))
         await query.message.reply_text(
             f"✅ Hold check interval set to *{_ht_interval_label(new_interval)}*.", parse_mode="Markdown",
@@ -1183,6 +1254,104 @@ async def recv_ht_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return HT.VIEW_QUEUE
 
     return HT.VIEW_QUEUE
+
+
+def _ht_search_decision_keyboard(ref: str) -> InlineKeyboardMarkup:
+    # Literal ref in callback_data, same pattern dlv_batch._db_taken_keyboard
+    # already uses — short enough to stay well under Telegram's 64-byte limit.
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🗑 Release",       callback_data=f"htsearch:release:{ref}"),
+        InlineKeyboardButton("✋ Keep Holding",   callback_data=f"htsearch:keep:{ref}"),
+    ]])
+
+
+def _ht_format_search_detail(item: Dict, user_id: int, live: Optional[Dict], current_valuer: Optional[Dict]) -> str:
+    """Build the labeled detail block for one searched held ref: who it's
+    held for, when, local last-checked/error, live status/node/consideration
+    (when the live lookup succeeded), and who's actually holding it live
+    right now (may differ from held_valuer_name if a takeover hasn't been
+    caught by the guard job yet). "Added By" is shown only to admin/ICT
+    admin — for anyone else viewing their own held ref it's always "you",
+    so showing it would be redundant."""
+    fields = [("✋ Held For", item.get("held_valuer_name") or "—"),
+              ("🕒 Held At",  item.get("held_at") or "—")]
+    if item.get("last_checked"):
+        fields.append(("🔄 Last Checked", item["last_checked"]))
+    if item.get("last_error"):
+        fields.append(("⚠️ Last Error", item["last_error"]))
+
+    if live is None:
+        fields.append(("📡 Live Status", "⚠️ unavailable right now"))
+    else:
+        fields.append(("📊 Status", live.get("application_status") or "—"))
+        fields.append(("🔖 Node", live.get("node") or "—"))
+        fields.append(consideration_field(live))
+        fields.append(assessor_field(live))
+        if current_valuer and current_valuer.get("names"):
+            fields.append(("👤 Currently Held By (live)", current_valuer["names"]))
+
+    if _ht_sees_all(user_id) and item.get("added_by"):
+        added_by_name = item.get("added_by_name") or load_user_names().get(str(item["added_by"]), str(item["added_by"]))
+        fields.append(("➕ Added By", added_by_name))
+
+    return format_labeled_block(1, item.get("ref", "?"), fields)
+
+
+async def recv_ht_search_ref(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Look up one typed reference number within the viewer's own scoped
+    held-queue snapshot (sess.search_items, set by htq:search — never the
+    full list, so a non-admin can't probe/act on someone else's held ref by
+    guessing its number). Found -> fetch live status/node/consideration/
+    current-valuer best-effort (a transient failure shows local info only,
+    it never blocks the Release/Keep decision) and show it with the
+    Release/Keep keyboard. Not found -> reprompt."""
+    sess = _get_ht_sess(ctx)
+    ref  = (update.message.text or "").strip()
+    item = next((i for i in sess.search_items if i.get("ref") == ref), None)
+    if not item:
+        await update.message.reply_text(
+            "⚠️ No held task found for that reference (or you don't have access to it). Try again, or 🛑 Cancel.",
+        )
+        return HT.SEARCH_REF
+
+    live, current_valuer = None, None
+    tokens = _any_valid_tokens()
+    if tokens:
+        try:
+            task = _search_ref_dlv(tokens, ref)
+            if task:
+                detail         = _fetch_ref_detail_dlv(tokens, task["id"])
+                live           = _classify_dlv_detail(detail)
+                current_valuer = _ht_current_valuer(detail.get("actors") or [])
+        except Exception as e:
+            logger.warning("Hold Tasks search: live lookup failed for %s: %s", ref, e)
+
+    block = _ht_format_search_detail(item, update.effective_user.id, live, current_valuer)
+    await update.message.reply_text(
+        f"🔍 *Held Task Detail*\n\n{block}\n\nRelease this task, or keep holding it?",
+        parse_mode="Markdown",
+        reply_markup=_ht_search_decision_keyboard(ref),
+    )
+    return HT.SEARCH_DECISION
+
+
+async def recv_ht_search_decision(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    # Release or Keep Holding the single ref shown by recv_ht_search_ref.
+    query = update.callback_query
+    await query.answer()
+    _, action, ref = query.data.split(":", 2)
+
+    if action == "keep":
+        await query.edit_message_text(f"✋ Still holding `{md_escape(ref)}`.", parse_mode="Markdown")
+        await query.message.reply_text("Use the menu to continue.", reply_markup=_main_menu_for(query.message.chat_id))
+        return ConversationHandler.END
+
+    remaining = [i for i in load_hold_tasks() if i.get("ref") != ref]
+    clear_hold_and_remove({ref})
+    save_hold_tasks(remaining)
+    await query.edit_message_text(f"🔓 Released `{md_escape(ref)}` from hold.", parse_mode="Markdown")
+    await query.message.reply_text("Use the menu to continue.", reply_markup=_main_menu_for(query.message.chat_id))
+    return ConversationHandler.END
 
 
 async def recv_ht_release_toggle(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1267,6 +1436,8 @@ def register(app: Application) -> None:
                 CallbackQueryHandler(recv_ht_release_toggle,  pattern=r"^ht_reltoggle:"),
                 CallbackQueryHandler(recv_ht_release_confirm, pattern=r"^ht_relconfirm$|^ht_relcancel$"),
             ],
+            HT.SEARCH_REF:         [MessageHandler(not_cancel, recv_ht_search_ref)],
+            HT.SEARCH_DECISION:    [CallbackQueryHandler(recv_ht_search_decision, pattern=r"^htsearch:")],
         },
         fallbacks=[
             CommandHandler("cancel", cmd_cancel),

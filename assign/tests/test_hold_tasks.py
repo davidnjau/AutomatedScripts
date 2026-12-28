@@ -33,6 +33,7 @@ def _make_update_with_message(text=""):
     update = MagicMock()
     update.message.text = text
     update.message.reply_text = AsyncMock()
+    update.effective_user.id = 123   # chat_id == user_id, this bot is 1:1 DM-only
     return update
 
 
@@ -45,6 +46,7 @@ def _make_update_with_callback(data):
     query.edit_message_reply_markup = AsyncMock()
     query.message.reply_text = AsyncMock()
     query.message.chat_id = 123
+    query.from_user.id = 123   # chat_id == user_id, this bot is 1:1 DM-only
     return update
 
 
@@ -101,6 +103,70 @@ class TestHoldTasksPersistence(unittest.TestCase):
         store = dlv_core._load_consolidated()
         self.assertEqual(store["NEW_REF"]["status"], "assigned")
         self.assertEqual(store["NEW_REF"]["hold"]["held_valuer_name"], "Jane")
+
+    def test_added_by_is_stored_at_top_level_not_inside_hold(self):
+        # So filter_own_records-style access (and _ht_visible_items) can read
+        # it the same way every other feature's added_by does, and so it
+        # doesn't pollute the hold sub-object itself.
+        ht.save_hold_tasks([{"ref": "A", "held_valuer_name": "Jane", "added_by": 111, "added_by_name": "Marcel"}])
+        store = dlv_core._load_consolidated()
+        self.assertEqual(store["A"]["added_by"], 111)
+        self.assertEqual(store["A"]["added_by_name"], "Marcel")
+        self.assertNotIn("added_by", store["A"]["hold"])
+
+    def test_added_by_round_trips_through_load_hold_tasks(self):
+        ht.save_hold_tasks([{"ref": "A", "held_valuer_name": "Jane", "added_by": 111}])
+        item = ht.load_hold_tasks()[0]
+        self.assertEqual(item["added_by"], 111)
+
+    def test_load_hold_tasks_omits_added_by_key_when_never_set(self):
+        # Preserves the exact-equality roundtrip test above (items with no
+        # added_by must come back with no added_by key at all, not None).
+        ht.save_hold_tasks([{"ref": "A", "held_valuer_name": "Jane"}])
+        item = ht.load_hold_tasks()[0]
+        self.assertNotIn("added_by", item)
+
+    def test_save_hold_tasks_never_clobbers_an_existing_added_by(self):
+        """Regression: manually holding a ref via Hold Tasks must never
+        reattribute a ref someone else already owns (e.g. assigned it via
+        Quick Assign) to whoever happens to add it to the hold queue."""
+        ht.save_hold_tasks([{"ref": "A", "held_valuer_name": "Jane", "added_by": 111}])
+        ht.save_hold_tasks([{"ref": "A", "held_valuer_name": "Jane", "added_by": 222}])
+        self.assertEqual(ht.load_hold_tasks()[0]["added_by"], 111)
+
+
+class TestHtSeesAllAndVisibleItems(unittest.TestCase):
+    """_ht_sees_all / _ht_visible_items — admin or ICT admin see every held
+    task; anyone else sees only the ones they themselves added. Mirrors
+    ocr_audit._oh_sees_all/_oh_visible_records exactly."""
+
+    def test_admin_sees_all(self):
+        with patch.object(ht, "is_admin", return_value=True), patch.object(ht, "is_ict_admin", return_value=False):
+            self.assertTrue(ht._ht_sees_all(9))
+
+    def test_ict_admin_sees_all(self):
+        with patch.object(ht, "is_admin", return_value=False), patch.object(ht, "is_ict_admin", return_value=True):
+            self.assertTrue(ht._ht_sees_all(9))
+
+    def test_plain_user_does_not_see_all(self):
+        with patch.object(ht, "is_admin", return_value=False), patch.object(ht, "is_ict_admin", return_value=False):
+            self.assertFalse(ht._ht_sees_all(9))
+
+    def test_admin_gets_every_item_regardless_of_added_by(self):
+        items = [{"ref": "A", "added_by": 1}, {"ref": "B", "added_by": 2}, {"ref": "C"}]
+        with patch.object(ht, "is_admin", return_value=True), patch.object(ht, "is_ict_admin", return_value=False):
+            self.assertEqual(ht._ht_visible_items(items, 9), items)
+
+    def test_plain_user_sees_only_their_own(self):
+        items = [{"ref": "A", "added_by": 9}, {"ref": "B", "added_by": 2}, {"ref": "C"}]
+        with patch.object(ht, "is_admin", return_value=False), patch.object(ht, "is_ict_admin", return_value=False):
+            visible = ht._ht_visible_items(items, 9)
+        self.assertEqual([i["ref"] for i in visible], ["A"])
+
+    def test_item_with_no_added_by_is_invisible_to_a_plain_user(self):
+        items = [{"ref": "C"}]   # predates this feature, or an untracked path
+        with patch.object(ht, "is_admin", return_value=False), patch.object(ht, "is_ict_admin", return_value=False):
+            self.assertEqual(ht._ht_visible_items(items, 9), [])
 
 
 class TestAutoHoldRef(unittest.TestCase):
@@ -391,8 +457,10 @@ class TestHtShowQueue(unittest.TestCase):
         edit_fn = AsyncMock()
         ctx = MagicMock()
         ctx.bot.send_message = AsyncMock()
-        items = [{"ref": "REF1", "held_valuer_name": "Jane_Doe"}]
-        with patch.object(ht, "load_hold_tasks", return_value=items):
+        items = [{"ref": "REF1", "held_valuer_name": "Jane_Doe", "added_by": 123}]
+        with patch.object(ht, "load_hold_tasks", return_value=items), \
+             patch.object(ht, "is_admin", return_value=False), \
+             patch.object(ht, "is_ict_admin", return_value=False):
             _run(ht._ht_show_queue(edit_fn, 123, ctx))
         text = edit_fn.call_args[0][0]
         self.assertIn("Jane\\_Doe", text)
@@ -442,7 +510,9 @@ class TestCmdHoldTasks(unittest.TestCase):
         ctx = MagicMock()
         ctx.user_data = {}
         with patch.object(ht, "allowed", return_value=True), \
-             patch.object(ht, "load_hold_tasks", return_value=[{"ref": "X"}]):
+             patch.object(ht, "is_admin", return_value=False), \
+             patch.object(ht, "is_ict_admin", return_value=False), \
+             patch.object(ht, "load_hold_tasks", return_value=[{"ref": "X", "added_by": 123}]):
             result = _run(ht.cmd_hold_tasks(update, ctx))
         self.assertEqual(result, ht.HT.MENU)
         update.message.reply_text.assert_called_once()
@@ -566,6 +636,7 @@ class TestRecvHtManualValuer(unittest.TestCase):
         saved_items = mock_save.call_args[0][0]
         self.assertEqual(len(saved_items), 2)
         self.assertTrue(all(i["held_valuer_uid"] == "uid-1" for i in saved_items))
+        self.assertTrue(all(i["added_by"] == 123 for i in saved_items))
 
     def test_cancel_ends_without_saving(self):
         update = _make_update_with_callback("ht_mval:cancel")
@@ -756,6 +827,7 @@ class TestRecvHtParcelValuer(unittest.TestCase):
         saved = mock_save.call_args[0][0]
         self.assertEqual(saved[0]["ref"], "REG/TSFR/A")
         self.assertEqual(saved[0]["held_valuer_uid"], "uid-1")
+        self.assertEqual(saved[0]["added_by"], 123)
 
     def test_already_held_by_same_valuer_is_held_directly(self):
         update = _make_update_with_callback("ht_pval:0")
@@ -863,6 +935,9 @@ class TestRecvHtConfirmAdd(unittest.TestCase):
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0]["ref"], "REG/TSFR/A")
         self.assertEqual(saved[0]["held_valuer_uid"], "uid-1")
+        # Attributed to whoever confirmed the add, so it's visible under
+        # their own Hold Tasks view (_ht_visible_items).
+        self.assertEqual(saved[0]["added_by"], 123)
 
     def test_cancel_ends_without_saving(self):
         update = _make_update_with_callback("ht_cancel")
@@ -912,11 +987,156 @@ class TestRecvHtQueueAction(unittest.TestCase):
         sess = ctx.user_data["ht_session"]
         self.assertEqual(sess.release_items, [])
 
+    def test_release_items_scoped_to_own_refs_for_a_plain_user(self):
+        # query.from_user.id == 123 (see _make_update_with_callback). A plain
+        # user must not even be OFFERED someone else's held ref to release.
+        update = _make_update_with_callback("htq:release")
+        ctx = MagicMock()
+        ctx.user_data = {}
+        items = [{"ref": "MINE", "added_by": 123}, {"ref": "THEIRS", "added_by": 999}]
+        with patch.object(ht, "load_hold_tasks", return_value=items), \
+             patch.object(ht, "is_admin", return_value=False), \
+             patch.object(ht, "is_ict_admin", return_value=False):
+            result = _run(ht.recv_ht_queue_action(update, ctx))
+        self.assertEqual(result, ht.HT.RELEASE_SELECT)
+        self.assertEqual([i["ref"] for i in ctx.user_data["ht_session"].release_items], ["MINE"])
+
+    def test_search_with_no_visible_items_shows_message(self):
+        update = _make_update_with_callback("htq:search")
+        ctx = MagicMock()
+        ctx.user_data = {}
+        with patch.object(ht, "load_hold_tasks", return_value=[]):
+            result = _run(ht.recv_ht_queue_action(update, ctx))
+        self.assertEqual(result, ht.HT.VIEW_QUEUE)
+        update.callback_query.edit_message_text.assert_called_once()
+        self.assertIn("no held tasks", update.callback_query.edit_message_text.call_args[0][0].lower())
+
+    def test_search_prompts_for_ref_and_scopes_search_items(self):
+        update = _make_update_with_callback("htq:search")
+        ctx = MagicMock()
+        ctx.user_data = {}
+        items = [{"ref": "MINE", "added_by": 123}, {"ref": "THEIRS", "added_by": 999}]
+        with patch.object(ht, "load_hold_tasks", return_value=items), \
+             patch.object(ht, "is_admin", return_value=False), \
+             patch.object(ht, "is_ict_admin", return_value=False):
+            result = _run(ht.recv_ht_queue_action(update, ctx))
+        self.assertEqual(result, ht.HT.SEARCH_REF)
+        self.assertEqual([i["ref"] for i in ctx.user_data["ht_session"].search_items], ["MINE"])
+
     def test_close_ends_conversation(self):
         update = _make_update_with_callback("htq:close")
         ctx = MagicMock()
         result = _run(ht.recv_ht_queue_action(update, ctx))
         self.assertEqual(result, ht.ConversationHandler.END)
+
+
+class TestRecvHtSearchRef(unittest.TestCase):
+    """recv_ht_search_ref — look up a typed ref within the viewer's own
+    scoped snapshot (sess.search_items), then try a best-effort live lookup
+    before showing the Release/Keep decision."""
+
+    def _update(self, text):
+        update = MagicMock()
+        update.message.text = text
+        update.message.reply_text = AsyncMock()
+        update.effective_user.id = 123
+        return update
+
+    def test_ref_not_in_scoped_snapshot_reprompts(self):
+        update = self._update("GHOST/REF")
+        ctx = MagicMock()
+        ctx.user_data = {"ht_session": ht.HTSession(search_items=[{"ref": "REAL/REF", "held_valuer_name": "Jane"}])}
+        result = _run(ht.recv_ht_search_ref(update, ctx))
+        self.assertEqual(result, ht.HT.SEARCH_REF)
+        self.assertIn("No held task found", update.message.reply_text.call_args[0][0])
+
+    def test_found_ref_shows_detail_and_decision_keyboard(self):
+        update = self._update("REAL/REF")
+        ctx = MagicMock()
+        item = {"ref": "REAL/REF", "held_valuer_name": "Jane Doe", "held_at": "2026-12-01T00:00:00"}
+        ctx.user_data = {"ht_session": ht.HTSession(search_items=[item])}
+        with patch.object(ht, "_any_valid_tokens", return_value=TOKENS), \
+             patch.object(ht, "_search_ref_dlv", return_value={"id": "1"}), \
+             patch.object(ht, "_fetch_ref_detail_dlv", return_value={"actors": []}), \
+             patch.object(ht, "_classify_dlv_detail", return_value={
+                 "application_status": "ONGOING", "node": "VALUATION_STAMP_DUTY_VALUER_REPORT",
+                 "consideration_amount": "", "currency_code": "", "assessor": "",
+             }):
+            result = _run(ht.recv_ht_search_ref(update, ctx))
+        self.assertEqual(result, ht.HT.SEARCH_DECISION)
+        text = update.message.reply_text.call_args[0][0]
+        self.assertIn("Jane Doe", text)
+        markup = update.message.reply_text.call_args[1]["reply_markup"]
+        datas = [b.callback_data for row in markup.inline_keyboard for b in row]
+        self.assertIn("htsearch:release:REAL/REF", datas)
+        self.assertIn("htsearch:keep:REAL/REF", datas)
+
+    def test_live_lookup_failure_still_shows_local_detail(self):
+        # A transient live-lookup failure must never block the decision —
+        # the user can still release/keep based on local info.
+        update = self._update("REAL/REF")
+        ctx = MagicMock()
+        item = {"ref": "REAL/REF", "held_valuer_name": "Jane Doe"}
+        ctx.user_data = {"ht_session": ht.HTSession(search_items=[item])}
+        with patch.object(ht, "_any_valid_tokens", return_value=TOKENS), \
+             patch.object(ht, "_search_ref_dlv", side_effect=RuntimeError("boom")):
+            result = _run(ht.recv_ht_search_ref(update, ctx))
+        self.assertEqual(result, ht.HT.SEARCH_DECISION)
+        self.assertIn("unavailable", update.message.reply_text.call_args[0][0].lower())
+
+    def test_no_tokens_still_shows_local_detail(self):
+        update = self._update("REAL/REF")
+        ctx = MagicMock()
+        item = {"ref": "REAL/REF", "held_valuer_name": "Jane Doe"}
+        ctx.user_data = {"ht_session": ht.HTSession(search_items=[item])}
+        with patch.object(ht, "_any_valid_tokens", return_value=None):
+            result = _run(ht.recv_ht_search_ref(update, ctx))
+        self.assertEqual(result, ht.HT.SEARCH_DECISION)
+
+    def test_added_by_shown_only_to_a_sees_all_viewer(self):
+        update = self._update("REAL/REF")
+        ctx = MagicMock()
+        item = {"ref": "REAL/REF", "held_valuer_name": "Jane", "added_by": 999, "added_by_name": "Marcel"}
+        ctx.user_data = {"ht_session": ht.HTSession(search_items=[item])}
+        with patch.object(ht, "_any_valid_tokens", return_value=None), \
+             patch.object(ht, "is_admin", return_value=True), patch.object(ht, "is_ict_admin", return_value=False):
+            _run(ht.recv_ht_search_ref(update, ctx))
+        self.assertIn("Marcel", update.message.reply_text.call_args[0][0])
+
+    def test_added_by_hidden_from_a_plain_user(self):
+        update = self._update("REAL/REF")
+        ctx = MagicMock()
+        item = {"ref": "REAL/REF", "held_valuer_name": "Jane", "added_by": 123, "added_by_name": "Marcel"}
+        ctx.user_data = {"ht_session": ht.HTSession(search_items=[item])}
+        with patch.object(ht, "_any_valid_tokens", return_value=None), \
+             patch.object(ht, "is_admin", return_value=False), patch.object(ht, "is_ict_admin", return_value=False):
+            _run(ht.recv_ht_search_ref(update, ctx))
+        self.assertNotIn("Marcel", update.message.reply_text.call_args[0][0])
+
+
+class TestRecvHtSearchDecision(unittest.TestCase):
+    def test_keep_does_not_release(self):
+        update = _make_update_with_callback("htsearch:keep:REAL/REF")
+        ctx = MagicMock()
+        with patch.object(ht, "clear_hold_and_remove") as mock_clear, \
+             patch.object(ht, "save_hold_tasks") as mock_save:
+            result = _run(ht.recv_ht_search_decision(update, ctx))
+        self.assertEqual(result, ht.ConversationHandler.END)
+        mock_clear.assert_not_called()
+        mock_save.assert_not_called()
+        self.assertIn("Still holding", update.callback_query.edit_message_text.call_args[0][0])
+
+    def test_release_clears_hold_and_saves_remaining(self):
+        update = _make_update_with_callback("htsearch:release:REAL/REF")
+        ctx = MagicMock()
+        with patch.object(ht, "load_hold_tasks", return_value=[{"ref": "REAL/REF"}, {"ref": "OTHER"}]), \
+             patch.object(ht, "clear_hold_and_remove") as mock_clear, \
+             patch.object(ht, "save_hold_tasks") as mock_save:
+            result = _run(ht.recv_ht_search_decision(update, ctx))
+        self.assertEqual(result, ht.ConversationHandler.END)
+        mock_clear.assert_called_once_with({"REAL/REF"})
+        mock_save.assert_called_once_with([{"ref": "OTHER"}])
+        self.assertIn("Released", update.callback_query.edit_message_text.call_args[0][0])
 
 
 class TestRecvHtReleaseConfirm(unittest.TestCase):
