@@ -58,6 +58,7 @@ def _make_update_with_callback(data):
     query.edit_message_text = AsyncMock()
     query.message.reply_text = AsyncMock()
     query.message.chat_id = 555
+    update.effective_user.id = 555   # chat_id == user_id, this bot is 1:1 DM-only
     return update
 
 
@@ -402,7 +403,8 @@ class TestRecvConfirm(unittest.TestCase):
              patch.object(na.asyncio, "to_thread", new=AsyncMock(return_value=([], {}))):
             _run(na.recv_confirm(update, ctx))
         mock_persist.assert_called_once_with(
-            "R1", "Jane", "1", extra={"valuer_acct": "A1", "tag": "Direct", "workflow": "stamp_duty"},
+            "R1", "Jane", "1",
+            extra={"valuer_acct": "A1", "tag": "Direct", "workflow": "stamp_duty", "added_by": 555},
         )
 
     def test_land_rent_workflow_omits_node_from_request_body(self):
@@ -426,7 +428,8 @@ class TestRecvConfirm(unittest.TestCase):
         self.assertEqual(call_args.args[0], na.LRD_FIX_PARCEL_NUMBER_URL)
         self.assertEqual(call_args.kwargs["json"], {"reference_number": "R1", "valuation_officer": "1"})
         mock_persist.assert_called_once_with(
-            "R1", "Jane", "1", extra={"valuer_acct": "A1", "tag": "Direct", "workflow": "land_rent"},
+            "R1", "Jane", "1",
+            extra={"valuer_acct": "A1", "tag": "Direct", "workflow": "land_rent", "added_by": 555},
         )
 
     def test_stamp_duty_workflow_still_includes_node(self):
